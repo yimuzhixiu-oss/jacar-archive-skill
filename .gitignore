@@ -4,3 +4,6 @@ __pycache__/
 .jacar/
 downloads/
 *.zip
+*.bak
+*.bak-*
+*.orig

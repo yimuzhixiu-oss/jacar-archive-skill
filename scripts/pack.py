@@ -18,6 +18,15 @@ EXCLUDE_DIRS = {"__pycache__", ".git", ".jacar", "downloads", "tests", ".idea", 
 EXCLUDE_FILES = {".DS_Store", "Thumbs.db"}
 
 
+def _is_junk(name: str) -> bool:
+    """编辑器备份、临时文件不该进包。"""
+    return (
+        name in EXCLUDE_FILES
+        or name.endswith((".pyc", ".bak", ".orig", ".swp", "~"))
+        or ".bak-" in name
+    )
+
+
 def read_versions() -> tuple[str, str]:
     ver_file = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
     skill_md = (ROOT / "SKILL.md").read_text(encoding="utf-8")
@@ -47,7 +56,7 @@ def main() -> int:
             rel = p.relative_to(ROOT)
             if any(part in EXCLUDE_DIRS for part in rel.parts):
                 continue
-            if p.name in EXCLUDE_FILES or p.suffix == ".pyc":
+            if _is_junk(p.name):
                 continue
             z.write(p, Path(SKILL_NAME) / rel)
             count += 1
