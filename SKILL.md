@@ -8,7 +8,7 @@ description: >-
   国立公文書館、防卫研究所史料、或给出 jacar.archives.go.jp/aj/search?fond=… 链接并要求
   下载/整理/归档史料时使用。也用于修复既有史料库的命名与缺失元数据。
 metadata:
-  version: 1.2.3
+  version: 2.0.0
   requires:
     binaries: [python3]
     python: [requests, beautifulsoup4, Pillow]
@@ -24,6 +24,20 @@ metadata:
 - 用户给了一个 `https://www.jacar.archives.go.jp/aj/search?fond=B…` 链接，想要里面的全部资料
 - 用户要整理已下载的 JACAR 史料（命名不统一、缺 目錄.md）
 - 用户在做近代日本对外关系史的研究，需要某一簿冊的完整影像与元数据
+
+## 从 1.x 升上来要注意
+
+2.0 把支持范围从外務省一馆扩到三馆，同时改了几处语义，升级前看一眼：
+
+| 变化 | 影响 |
+| --- | --- |
+| 编号不再限定 `B` 开头 | `A0…`／`C0…` 现在也能解析；老库不受影响 |
+| `plan` 的 JSON `schema` 由 2 升到 3 | 旧清单文件请重新 `plan` 一次，别直接 `run` |
+| 缺库根、范围未定、层数未定一律 `exit 2` | 上层要转述给用户，不能当报错处理 |
+| `--create-missing` 不再生效 | 由 `--layers` 决定是否新建、建几层；参数保留只为兼容旧命令 |
+| 解析不到就抛错 | 以前会返回空列表，现在是 `exit 5`，看到即页面结构有变 |
+
+**已有数据不用动**：脚本以编号为主键幂等，`git pull` 后重跑会跳过全部已完成项。
 
 ## 支持哪三个馆
 
