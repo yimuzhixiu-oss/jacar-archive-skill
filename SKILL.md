@@ -8,7 +8,7 @@ description: >-
   国立公文書館、防卫研究所史料、或给出 jacar.archives.go.jp/aj/search?fond=… 链接并要求
   下载/整理/归档史料时使用。也用于修复既有史料库的命名与缺失元数据。
 metadata:
-  version: 1.2.1
+  version: 1.2.2
   requires:
     binaries: [python3]
     python: [requests, beautifulsoup4, Pillow]

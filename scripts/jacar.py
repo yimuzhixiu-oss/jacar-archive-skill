@@ -200,9 +200,12 @@ def cmd_locate(args) -> int:
     fond = parse_target(args.target).value
     root = _resolve_root(args, load_config())
     if root is None:
-        raise SystemExit(
-            '没有库根目录。先设一次：jacar.py config --root "<史料库最外层目录>"'
+        print(
+            "还没有确定史料放在哪个目录。先问用户要放在哪，再执行：\n"
+            '  jacar.py config --root "<用户给的目录>"\n'
+            '只想看这一次的定位：jacar.py locate <target> --root "<目录>"'
         )
+        return 2
 
     client = make_client(delay=args.delay)
     records, _ = fetch_all(client, fond)
@@ -319,6 +322,9 @@ def cmd_plan(args) -> int:
     locate_info = None
     notes: list[str] = []
     layers = getattr(args, "layers", None)
+    if layers not in (None, "", "full", "book") and not str(layers).isdigit():
+        print(f"--layers 只能是 full / book / 数字（第几级），收到 {layers!r}")
+        return 2
     hier_names = [n.name for n in book.hierarchy]
 
     if explicit_base is not None:
@@ -460,9 +466,16 @@ def cmd_plan(args) -> int:
 
 # ── run ─────────────────────────────────────────────────
 def cmd_run(args) -> int:
-    plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+    plan_path = Path(args.plan)
+    if not plan_path.is_file():
+        raise SystemExit(
+            f"找不到清单文件：{plan_path}\n"
+            "清单由 plan 生成，先跑一次再执行：\n"
+            "  jacar.py plan <target> --layers <层数>"
+        )
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
     # plan 存在 {base}/.jacar/ 下，其父目录就是 base
-    jacar_dir = Path(args.plan).resolve().parent
+    jacar_dir = plan_path.resolve().parent
     root = jacar_dir.parent
 
     if not args.confirm:
