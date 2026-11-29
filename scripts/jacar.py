@@ -153,7 +153,13 @@ def cmd_probe(args) -> int:
     records, total = fetch_all(client, fond)
     book, items = split_book(records)
     if not items:
-        print("这个簿冊下面没有可下载的条目。")
+        if len(records) == 1 and records[0].kind == "件名":
+            ref = records[0].refcode
+            print(f"{ref} 是一件，不是簿冊——它下面本来就没有子条目。\n")
+            print("  要下这一件：plan {0} --only-item --layers <层数>".format(ref))
+            print("  要下整冊：先 plan {0}，脚本会说明它属于哪一冊、共几件".format(ref))
+            return 2
+        print("这个簿冊下面没有可下载的条目（可能未数字化）。")
         return 1
     first = items[0]
 
@@ -271,11 +277,17 @@ def cmd_plan(args) -> int:
             raise SystemExit(f"base 目录不存在：{explicit_base}")
 
     if explicit_base is None and root is None:
-        raise SystemExit(
-            "没有指定 --base，本机也没配库根目录。二选一：\n"
-            '  jacar.py config --root "<史料库最外层目录>"    # 以后自动定位\n'
+        print(
+            "还没有确定史料放在哪个目录。这件事必须问用户，不要替他挑。\n\n"
+            "先问清楚两件事：\n"
+            "  1. 放在哪个盘（Windows 如 D:／E:，macOS/Linux 如 /Volumes/…）\n"
+            "  2. 放在哪个目录（已有史料库就用它的最外层；没有就让用户指定）\n\n"
+            "用户答复后再执行，目录不存在会自动创建：\n"
+            '  jacar.py config --root "<用户指定的目录>"\n\n'
+            "只想这一次换个位置，也可以：\n"
             '  jacar.py plan <target> --base "<件名级目录>"'
         )
+        return 2
 
     client = make_client(delay=args.delay)
 
@@ -781,6 +793,14 @@ def cmd_config(args) -> int:
         return 0
 
     changed = False
+    # root 指向的目录若还不存在就建出来，免得配好了跑 plan 又说不存在
+    if getattr(args, "root", None):
+        rp = Path(args.root).expanduser()
+        if not rp.is_dir():
+            rp.mkdir(parents=True, exist_ok=True)
+            print(f"目录不存在，已创建：{rp.resolve()}")
+        args.root = str(rp.resolve())
+
     for key in CONFIG_KEYS:
         val = getattr(args, key, None)
         if val is not None:
