@@ -316,16 +316,43 @@ def side_dirs(path: Path, exclude_hidden: bool = True) -> list[Path]:
     return items
 
 
-def match_existing(parent: Path, segment: str) -> Path | None:
-    """在 parent 下找"异体字归一后同名"的目录；优先完全一致。"""
-    key = variant_key(segment)
+def match_existing(parent: Path, segment: str, *, key=variant_key) -> Path | None:
+    """在 parent 下找"归一后同名"的目录；优先完全一致。
+
+    key 决定比较口径：标题段用 variant_key（认异体字与空格），
+    階層名用 hier_key（还要认全角数字与标点）。
+    """
+    k = key(segment)
     exact = parent / segment
     if exact.is_dir():
         return exact
     for d in side_dirs(parent):
-        if variant_key(d.name) == key:
+        if key(d.name) == k:
             return d
     return None
+
+
+def resolve_path(
+    base: Path,
+    segments: list[str],
+    *,
+    key=variant_key,
+    dry: bool = True,
+) -> tuple[Path, list[str]]:
+    """在 base 下逐段下钻，已有目录复用，没有的按需新建。"""
+    notes: list[str] = []
+    cur = base
+    for seg in segments:
+        hit = match_existing(cur, seg, key=key)
+        if hit is not None:
+            if hit.name != seg:
+                notes.append(f"复用已有目录「{hit.name}」（原文为「{seg}」）")
+            cur = hit
+        else:
+            cur = cur / seg
+            if dry:
+                notes.append(f"将新建「{seg}」")
+    return cur, notes
 
 
 def resolve_book_dir(
@@ -352,15 +379,5 @@ def resolve_book_dir(
         notes.append(f"首段「{segs[0]}」与 base 同名，已跳过")
         segs = segs[1:]
 
-    cur = base
-    for seg in segs:
-        hit = match_existing(cur, seg)
-        if hit is not None:
-            if hit.name != seg:
-                notes.append(f"复用已有目录「{hit.name}」（原文为「{seg}」）")
-            cur = hit
-        else:
-            cur = cur / seg
-            if dry:
-                notes.append(f"将新建「{seg}」")
-    return cur, notes
+    cur, path_notes = resolve_path(base, segs, dry=dry)
+    return cur, notes + path_notes

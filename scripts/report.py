@@ -15,12 +15,47 @@ def _rel(p: Path, base: Path) -> str:
         return str(p)
 
 
+def render_scope_question(
+    book_ref: str,
+    book_title: str,
+    item_ref: str,
+    item_title: str,
+    n_items: int,
+) -> str:
+    """第一问：给的是单件时，问做到哪一步。"""
+    return (
+        "你给的是一件，不是一整冊。\n\n"
+        f"  件名     {item_ref}  {item_title[:38]}\n"
+        f"  所属簿冊  {book_ref}「{book_title[:34]}」共 {n_items} 件（含本件）\n\n"
+        "做到哪一步由你定，选一条：\n\n"
+        f"  1) 只下这一件\n     plan {item_ref} --only-item --layers <层数>\n\n"
+        f"  2) 下整冊 {n_items} 件\n     plan {book_ref} --whole-book --layers <层数>\n\n"
+        "--layers：full = 完整階層，book = 只建簿冊，数字 = 建到第几级。\n"
+        "拿不准就先不加 --layers，会接着问你要建到哪一层。"
+    )
+
+
+def render_layers_question(previews: list[tuple[str, str, str]]) -> str:
+    """第二问：要新建时，问往上建几层。
+
+    previews: [(说明, 预览路径, 参数示例)]
+    """
+    L = ["簿冊目录在库里没有，要新建。往上建几层由你定，我不预设：\n"]
+    for label, path, flag in previews:
+        L.append(f"  {label}")
+        L.append(f"    {path}")
+        L.append(f"    → {flag}\n")
+    L.append("看路径选，不用管数字。定好后带上 --layers 和 --create-missing 重跑，")
+    L.append("或者先把目录建好再用 --base 指过来。")
+    return "\n".join(L)
+
+
 def render_locate(res, root: Path, *, fond: str = "", book_title: str = "") -> str:
     """定位结果：找到 / 多个 / 没找到，三种都说清下一步怎么走。"""
     L: list[str] = []
     if book_title:
         L.append(f"这一「册」的名字：{book_title}")
-    L.append(f"史料库根目录：{root}")
+    L.append(f"库根目录：{root}")
     L.append(f"要找的文件夹：簿冊标题第一段「{res.item_name}」")
     L.append("")
 
@@ -79,8 +114,12 @@ def render_plan(plan: dict, base: Path) -> str:
         L.append("")
         L.append("放置位置是这么定的：")
         L.append(f"  库根目录：{loc['root']}")
-        L.append(f"  依据：簿冊标题第一段「{loc['item_name']}」{loc.get('why', '')}")
-        L.append(f"  命中：{loc['base']}")
+        if loc.get("mode") == "built":
+            L.append(f"  依据：库里没有，按 --layers {loc.get('layers')} 新建")
+            L.append(f"  簿冊目录：{loc['book_dir']}")
+        else:
+            L.append(f"  依据：簿冊标题第一段「{loc.get('item_name', '')}」{loc.get('why', '')}")
+            L.append(f"  命中：{loc['base']}")
         L.append("")
 
     n_items = len(plan["items"])
@@ -128,6 +167,14 @@ def render_run(stats: dict) -> str:
     L.append(f"  新建目录 {stats['dirs']} 个")
     L.append(f"  下载文件 {stats['downloaded']} 个（PDF {stats['pdf']} + 清单 {stats['csv']}）")
     L.append(f"  跳过 {stats['skipped']} 个（原本就有）")
+    if stats.get("dups"):
+        L.append(f"  合并 {stats['dups']} 个（内容与已下文件相同）")
+    if stats.get("no_pdf"):
+        L.append(f"  没有影像 {len(stats['no_pdf'])} 个：")
+        for ref, title in stats["no_pdf"][:8]:
+            L.append(f"    - {title[:40]}（{ref}）")
+        if len(stats["no_pdf"]) > 8:
+            L.append(f"    …… 另有 {len(stats['no_pdf']) - 8} 个")
     if stats["failed"]:
         L.append(f"  失败 {len(stats['failed'])} 个：")
         for ref, title, why in stats["failed"]:

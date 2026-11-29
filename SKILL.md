@@ -8,7 +8,7 @@ description: >-
   国立公文書館、防卫研究所史料、或给出 jacar.archives.go.jp/aj/search?fond=… 链接并要求
   下载/整理/归档史料时使用。也用于修复既有史料库的命名与缺失元数据。
 metadata:
-  version: 1.1.3
+  version: 1.2.0
   requires:
     binaries: [python3]
     python: [requests, beautifulsoup4, Pillow]
@@ -24,6 +24,23 @@ metadata:
 - 用户给了一个 `https://www.jacar.archives.go.jp/aj/search?fond=B…` 链接，想要里面的全部资料
 - 用户要整理已下载的 JACAR 史料（命名不统一、缺 目錄.md）
 - 用户在做近代日本对外关系史的研究，需要某一簿冊的完整影像与元数据
+
+## 支持哪三个馆
+
+| 馆 | 编号 | 取件方式 |
+| --- | --- | --- |
+| 外務省外交史料館 | `B0…` | 站内阅览页内嵌 PDF 直链 |
+| 防衛省防衛研究所 | `C0…` | 同上，与外務省完全一致 |
+| 国立公文書館 | `A0…` | 跳到 `digital.archives.go.jp` 取件 |
+
+三馆的检索页与详情页结构相同，差别只在「閲覧」按钮指向哪个域名。代码按**链接的域名**分派，不按编号前缀，也不为国立单开分支。
+
+国立有两种情况，都自动处理：
+
+- **有整本 PDF**：直接下（可能很大，见过 110 MB）
+- **只有逐页图**（`imagePrint`，如「表紙・目次」）：逐页取 IIIF 影像，本地合成 PDF
+  - 每页按需向 IIIF 服务要 1600 或 1100 宽的 JPEG，版面仍是原扫描页
+  - 慢：一页一个请求，95 页约 3 分钟（间隔 2 秒时）
 
 ## 先跑这一步
 
@@ -157,7 +174,13 @@ $PY scripts/jacar.py config --reset                      # 全部清除
 | --- | --- |
 | `--base` | 件名级目录；不传则按 `root` 自动定位 |
 | `--root` | 临时指定史料库根目录，覆盖配置 |
-| `--create-missing` | 件名目录不存在时，允许按建议位置新建 |
+| `--create-missing` | 目录不存在时，允许按建议位置新建 |
+| `--layers full\|N\|book` | 新建时往上建几层：`full` 完整階層 / `book` 只建簿冊 / `N` 建到第 N 级 |
+| `--only-item` | 给的是单件时，只下这一件 |
+| `--whole-book` | 给的是单件时，下它所属的整冊 |
+| `--book REF` | 直接指定簿冊编号，跳过从件名推断 |
+| `--meta-only` | 只写目錄.md 与清单，不下载 PDF |
+| `--accept` | 自动定位与階層有出入时，仍按定位结果继续 |
 | `--book-dir` | 直接指定簿冊目录，覆盖自动推导；繁简不一致时用 |
 | `--numbering append\|raw` | append＝主序号＋「／N」追加；raw＝全照原文 |
 | `--pdf-name body\|dir` | body＝PDF 用标题正文（默认）；dir＝与文件夹同名 |
@@ -166,6 +189,16 @@ $PY scripts/jacar.py config --reset                      # 全部清除
 | `--limit N` | 只做前 N 条，用于试跑 |
 | `--delay` / `--retries` | 请求间隔与重试次数 |
 | `--max-name-bytes` | 单个名字字节上限，默认 240 |
+
+## 何时会停下来问你
+
+三处，都是 `exit 2` + 打印选项，不会自己拍板：
+
+1. **给的是单件**：先问「只下这一件，还是下整冊」
+2. **要新建目录**：再问「往上建几层」，并把每种选择的完整路径打出来
+3. **定位对不上**：自动定位与階層有出入时列出来，确认无误再加 `--accept`
+
+用户一次给全（如 `--whole-book --layers full`）就跳过询问。
 
 ## 把已下载的 PDF 改成正文命名
 

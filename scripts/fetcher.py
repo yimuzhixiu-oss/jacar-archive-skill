@@ -6,6 +6,7 @@ import csv
 import io
 import json
 from pathlib import Path
+from urllib.parse import urljoin, urlparse
 
 from client import BASE, JacarClient
 from parser import ViewerEntry, parse_meta, parse_viewer
@@ -51,39 +52,71 @@ def export_csv(client: JacarClient, fond: str, dest: Path) -> int:
 
 
 # ── PDF ────────────────────────────────────────────────
-def resolve_pdf_entry(client: JacarClient, refcode: str) -> list[ViewerEntry]:
-    html = client.text(f"{BASE}/das/image/{refcode}")
-    entries = parse_viewer(html)
-    pdfs = [e for e in entries if e.kind == "pdf" and e.path]
-    if pdfs:
-        return pdfs
-    return [e for e in entries if e.path]
+def viewer_target(refcode: str, viewer_url: str | None = None) -> str:
+    """取件地址：优先用记录自带的「閲覧」链接，剥掉 #锚点。
 
-
-def download_pdf(client: JacarClient, refcode: str, dest_dir: Path) -> tuple[Path, str, int]:
-    """下载该 refcode 的 PDF。返回 (落盘路径, 官方文件名, 字节数)。
-
-    阅览页偶发 404（后端瞬时故障），重试三次再放弃。
+    外務省/防衛省指向 /das/image/{ref}，国立指向 digital.archives.go.jp/img/{id}，
+    两种页面里都有同一份 najContentList，所以这里只负责给出地址。
     """
-    import time
+    u = (viewer_url or "").strip()
+    if u:
+        u = u.split("#", 1)[0]
+        return urljoin(BASE, u) if u.startswith("/") else u
+    return f"{BASE}/das/image/{refcode}"
 
-    entries: list[ViewerEntry] = []
-    last: Exception | None = None
-    for attempt in range(3):
-        try:
-            entries = resolve_pdf_entry(client, refcode)
-            if entries:
-                break
-        except Exception as exc:                          # noqa: BLE001
-            last = exc
-            time.sleep(5 * (attempt + 1))
-    if not entries:
-        raise last or RuntimeError("阅览页没有给出可下载内容（可能是簿冊或无影像）")
 
-    entry = entries[0]
-    url = entry.path if entry.path.startswith("http") else f"{BASE}{entry.path}"
-    official = entry.name or f"{refcode}.pdf"
-    tmp = dest_dir / f".{refcode}.part"
+def origin_of(url: str) -> str:
+    p = urlparse(url)
+    return f"{p.scheme}://{p.netloc}" if p.scheme else BASE
+
+
+def absolutize(viewer_url: str, path: str) -> str:
+    """把 najContentList 里的相对 path 拼到该取件页所在的域名下。"""
+    if path.startswith("http"):
+        return path
+    return urljoin(origin_of(viewer_url), path)
+
+
+def resolve_pdf_entry(
+    client: JacarClient,
+    refcode: str,
+    viewer_url: str | None = None,
+) -> list[ViewerEntry]:
+    """取该条可下载的 PDF。
+
+    只认 `kind == "pdf"`：国立有些记录（如「表紙・目次」）只提供逐页图
+    （`iiifcanvas` / .jp2），没有整本 PDF。这种情况返回空，由上层记入跳过，
+    而不是把图片当 PDF 拉下来再报「不是 PDF」。
+    """
+    html = client.text(viewer_target(refcode, viewer_url))
+    return [e for e in parse_viewer(html) if e.kind == "pdf" and e.path]
+
+
+def fetch_pdf(
+    client: JacarClient,
+    entry: ViewerEntry,
+    dest_dir: Path,
+    *,
+    viewer_url: str = "",
+    refcode: str = "",
+    display_name: str | None = None,
+    key: str = "",
+) -> tuple[Path, str, int, bool]:
+    """把已解析出的内容项落盘。返回 (路径, 官方名, 字节数, 是否新下载)。
+
+    官方名相同时不重复写：国立不同 refcode 可能指向同一个整本 PDF，
+    这时第二次只会命中已有文件。
+    """
+    target = viewer_target(refcode, viewer_url)
+    url = entry.path if entry.path.startswith("http") else urljoin(origin_of(target), entry.path)
+    official = display_name or entry.name or f"{refcode or key}.pdf"
+    final = dest_dir / official
+
+    if final.is_file() and final.stat().st_size > 0:
+        return final, official, final.stat().st_size, False
+
+    stem = (key or refcode).replace(":", "_")
+    tmp = dest_dir / f".{stem}.part"
     size = client.download(url, tmp)
 
     with open(tmp, "rb") as fh:
@@ -92,9 +125,86 @@ def download_pdf(client: JacarClient, refcode: str, dest_dir: Path) -> tuple[Pat
         tmp.unlink(missing_ok=True)
         raise RuntimeError(f"下载到的不是 PDF（前 5 字节 {head!r}）")
 
-    final = dest_dir / official
     tmp.replace(final)
-    return final, official, size
+    return final, official, size, True
+
+
+def fetch_canvas_pdf(
+    client: JacarClient,
+    entries: list[ViewerEntry],
+    dest_dir: Path,
+    *,
+    origin: str,
+    official: str,
+    width: int = 0,
+    progress=None,
+) -> tuple[Path, str, int, bool]:
+    """把逐页 IIIF 影像合成一个 PDF（国立「纯图片型」记录走这条路）。
+
+    jp2 原图是 4960×3488，逐页拉全尺寸会把内存吃光，所以按需向 IIIF 服务
+    要指定宽度的 JPEG（`/full/{width},/0/default.jpg`），版面仍是原扫描页。
+    页数多时自动降一档宽度。
+    """
+    from PIL import Image
+
+    n = len(entries)
+    if not width:
+        width = 1600 if n <= 100 else 1100
+
+    images = []
+    for i, e in enumerate(entries, 1):
+        rel = f"{e.path}/full/{width},/0/default.jpg" if e.path.endswith(".jp2") else e.path
+        url = rel if rel.startswith("http") else urljoin(origin, rel)
+        resp = client.get(url)
+        images.append(Image.open(io.BytesIO(resp.content)).convert("RGB"))
+        if progress:
+            progress(i, n)
+
+    out = dest_dir / official
+    if len(images) == 1:
+        images[0].save(out, "PDF", resolution=150)
+    else:
+        images[0].save(out, "PDF", save_all=True, append_images=images[1:], resolution=150)
+    return out, official, out.stat().st_size, True
+
+
+def download_pdf(
+    client: JacarClient,
+    refcode: str,
+    dest_dir: Path,
+    *,
+    viewer_url: str | None = None,
+    display_name: str | None = None,
+    key: str = "",
+) -> tuple[Path, str, int]:
+    """解析 + 落盘。返回 (落盘路径, 官方文件名, 字节数)。
+
+    viewer_url 缺省时才退回 /das/image/{refcode}；相对 path 按该链接的 origin 拼，
+    这样国立（digital.archives.go.jp）不会拼到 JACAR 域名下。
+    """
+    import time
+
+    target = viewer_target(refcode, viewer_url)
+    entries: list[ViewerEntry] = []
+    last: Exception | None = None
+    for attempt in range(3):
+        try:
+            entries = resolve_pdf_entry(client, refcode, viewer_url)
+            if entries:
+                break
+        except Exception as exc:                          # noqa: BLE001
+            last = exc
+            time.sleep(5 * (attempt + 1))
+    if not entries:
+        raise last or RuntimeError(
+            f"取件页没有给出可下载内容（{target}）：可能是簿冊级、只有逐页图，或结构变了"
+        )
+
+    path, official, size, _new = fetch_pdf(
+        client, entries[0], dest_dir,
+        viewer_url=target, refcode=refcode, display_name=display_name, key=key,
+    )
+    return path, official, size
 
 
 # ── 目錄.md ────────────────────────────────────────────

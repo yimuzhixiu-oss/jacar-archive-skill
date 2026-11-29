@@ -95,3 +95,24 @@ Disallow: /aj/contentDownload/*
 ```
 
 `/content/item/.../raw/` 不在禁止名单，但仍有 Crawl-delay。默认 3 秒，`--delay 30` 完全守规。
+
+## 6. 国立公文書館（A0…）
+
+检索页、详情页与外務省同构。唯一差别是「閲覧」按钮指向 `https://www.digital.archives.go.jp/img/{id}`。
+
+**影像 ID 推不出来**：`A05020335400→1923302`、`A05020335600→1932518`、`A05020336000→1932959`，完全乱序，只能从检索行或详情页的链接里取。
+
+URL 形式只有 `/img/{id}`；`/img/{id}/1`、`/img/{id}/2` 都是 404。
+
+**階層节点**：末级是簿冊（`A24050244100`，1 字母 + 11 位），非末级是容器（`AA0000000000` / `BA0201060000`，2 字母 + 10 位）。
+
+**两种内容形态**，都在 `najContentList` 里：
+
+| 形态 | 结构 | 取法 |
+| --- | --- | --- |
+| 预置 PDF | 单项 `type: pdf` | `/content/item/da12/{cid}/raw/{name}.pdf` |
+| 纯图片 | N 项 `type: iiifcanvas` | `/content/item/da12/{cid}/iiif/{name}.jp2/full/{width},/0/default.jpg` |
+
+纯图片型的 `.jp2` **不能直接 GET**（返回 400，`content-type: image/jp2` 但 0 字节），必须带 IIIF 参数。`/full/full/0/default.jpg` 返回 3000×2110，`/full/1600,/0/default.jpg` 返回 1600 宽，都可用。
+
+「印刷」按钮是浏览器打印，不是预生成文件；用无头浏览器访问该站会被 CloudFront 返回 403。

@@ -11,7 +11,10 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from naming import book_segments, hier_key, is_noise_dir
+from naming import (
+    book_segments, fit_name, hier_key, is_noise_dir, match_existing,
+    sanitize, to_old_style,
+)
 
 
 @dataclass(slots=True)
@@ -127,3 +130,71 @@ def find_item_dir(
     if parent:
         note += f"，最接近的上级是「{parent.name}」"
     return LocateResult("missing", None, [], item, [note], parent)
+
+
+# ── 建链：按 layers 决定往上建几层 ──────────────────────
+@dataclass(slots=True)
+class Placement:
+    book_dir: Path
+    item_dir: Path              # 簿冊的父目录（件名级）
+    chain: list[Path]           # root → … → 簿冊
+    created: list[Path]         # 需要新建的（含簿冊）
+    kept: list[Path]            # 复用到的已有目录
+
+
+def expand_chain(
+    hier_names: list[str],
+    book_title: str,
+    layers: str | int | None,
+) -> list[str]:
+    """把「階層 + 件名/簿冊」展开成要逐级创建的目录名。
+
+    layers=None   只用标题段（旧行为：在 base 下建簿冊）
+           "full" 階層全建，再接标题段
+           "book" 只建簿冊那几段（跳过件名）
+           N      建到階層第 N 级，再接标题段
+    """
+    segs = book_segments(book_title)
+    if not segs:
+        return []
+    if layers in (None, ""):
+        return segs
+    if layers == "book":
+        return segs[1:] if len(segs) > 1 else segs
+    if layers == "full":
+        return list(hier_names) + segs
+    try:
+        n = int(layers)
+    except (TypeError, ValueError):
+        raise ValueError(f"layers 只能是 full / book / 数字，收到 {layers!r}")
+    return list(hier_names[: max(0, n)]) + segs
+
+
+def build_chain(
+    root: Path,
+    names: list[str],
+    *,
+    oldstyle: bool = False,
+) -> Placement:
+    """从 root 逐级下钻；已有目录复用，缺的记入 created（本函数不建目录）。"""
+    cur = root
+    chain = [root]
+    created: list[Path] = []
+    kept: list[Path] = []
+
+    for raw in names:
+        name = sanitize(to_old_style(raw) if oldstyle else raw)
+        name, _ = fit_name(name, 240)
+        if not name:
+            continue
+        hit = match_existing(cur, name, key=hier_key)
+        if hit is not None:
+            kept.append(hit)
+            cur = hit
+        else:
+            cur = cur / name
+            created.append(cur)
+        chain.append(cur)
+
+    item_dir = chain[-2] if len(chain) >= 2 else root
+    return Placement(cur, item_dir, chain, created, kept)

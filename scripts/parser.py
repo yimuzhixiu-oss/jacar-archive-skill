@@ -12,8 +12,14 @@ from dataclasses import dataclass, field
 
 from bs4 import BeautifulSoup
 
-REF_RE = re.compile(r"B\d{11}")
+REF_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z]\d{11}(?![0-9])")
+# 階層里的容器节点（CA…／BA…）：2 字母 + 10 位，与资料编号互不重叠
+NODE_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2}\d{10}(?![0-9])")
 DATE_RE = re.compile(r"data-count=\"(\d+)\"")
+
+
+class ParseDrift(RuntimeError):
+    """页面结构发生变化，继续跑只会产出错数据，必须停下来。"""
 
 
 # ── 数据结构 ────────────────────────────────────────────
@@ -21,6 +27,7 @@ DATE_RE = re.compile(r"data-count=\"(\d+)\"")
 class HierNode:
     name: str
     meta_id: str | None = None
+    kind: str = "node"             # ref = 簿冊/件名；node = 容器（CA…）；unknown
 
 
 @dataclass(slots=True)
@@ -114,9 +121,16 @@ def parse_search(html: str, page_no: int = 1) -> SearchPage:
             tree = []
             for a in row.select(".result-tree__item-label a"):
                 href = a.get("href", "")
-                mid = REF_RE.findall(href)
-                tree.append(HierNode(name=clean(a.get_text("", strip=True)),
-                                     meta_id=mid[0] if mid else None))
+                name = clean(a.get_text("", strip=True))
+                ref = REF_RE.search(href)
+                if ref:
+                    tree.append(HierNode(name, ref.group(0), "ref"))
+                    continue
+                node = NODE_RE.search(href)
+                if node:
+                    tree.append(HierNode(name, node.group(0), "node"))
+                    continue
+                tree.append(HierNode(name))
 
             csv_input = row.select_one("input.csv-export")
             img = row.select_one(".cell-image a.result-image-link")
@@ -135,27 +149,12 @@ def parse_search(html: str, page_no: int = 1) -> SearchPage:
                 )
             )
     else:
-        # 回退：整页扫 refcode，就近取标题
-        drift.append("主选择器 0 命中，已降级为全页扫描")
-        seen = set()
-        for m in REF_RE.finditer(html):
-            ref = m.group(0)
-            if ref in seen:
-                continue
-            seen.add(ref)
-            snippet = BeautifulSoup(html[max(0, m.start() - 4000): m.start() + 400], "html.parser")
-            h3 = snippet.find("h3")
-            records.append(
-                Record(
-                    refcode=ref,
-                    kind="unknown",
-                    title=clean(h3.get_text("", strip=True)) if h3 else "",
-                    hierarchy=[],
-                    summary={},
-                    csv_id=f"aj11/{ref}",
-                    viewer_url=None,
-                    page_no=page_no,
-                )
+        # 没有行时先看总数：有结果却解析不到 = 结构漂移，不能静默返回空列表
+        cnt0 = soup.select_one(".archive-result-header__count-total .count-number")
+        raw_total = int(cnt0["data-count"]) if (cnt0 and cnt0.get("data-count")) else 0
+        if raw_total > 0:
+            raise ParseDrift(
+                f"检索页显示 {raw_total} 条结果，却一行都没解析到；页面结构可能变了。"
             )
 
     # 总数与分页
@@ -197,6 +196,33 @@ FIELD_ALIASES = {
     "内容": "内容",
     "URI": "URI",
 }
+
+
+def parse_hierarchy(html: str) -> list[HierNode]:
+    """详情页的「階層」，**不含资料自身**。
+
+    末级一般是簿冊（`ref`）；材料群、系列等上级是容器节点（`node`，CA… 形式）。
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    ol = soup.select_one("ol.detail-header__main-tree-list")
+    if ol is None:
+        return []
+    nodes: list[HierNode] = []
+    for li in ol.select("li"):
+        a = li.select_one(".detail-header__main-tree-item-label a")
+        if a is None:
+            continue
+        name = clean(a.get_text("", strip=True))
+        if not name:
+            continue
+        href = a.get("href", "")
+        ref = REF_RE.search(href)
+        if ref:
+            nodes.append(HierNode(name, ref.group(0), "ref"))
+            continue
+        node = NODE_RE.search(href)
+        nodes.append(HierNode(name, node.group(0), "node") if node else HierNode(name))
+    return nodes
 
 
 def parse_meta(html: str) -> dict[str, str]:

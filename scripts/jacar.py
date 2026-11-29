@@ -14,6 +14,7 @@ import json
 import re
 import sys
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -34,14 +35,17 @@ _ensure_utf8_stdout()
 
 import report                                              # noqa: E402
 from client import BASE, RateLimited, make_client          # noqa: E402
-from fetcher import download_pdf, export_csv, write_meta_md  # noqa: E402
-from locator import find_item_dir                          # noqa: E402
+from fetcher import (                                      # noqa: E402
+    download_pdf, export_csv, fetch_canvas_pdf, fetch_pdf, origin_of,
+    resolve_pdf_entry, viewer_target, write_meta_md,
+)
+from locator import build_chain, expand_chain, find_item_dir  # noqa: E402
 from naming import (                                       # noqa: E402
     apply_parent_padding, compose_book_names, compose_title_body,
     compose_with_profile, fit_name, load_profile, resolve_book_dir, sanitize,
     to_old_style, variant_key,
 )
-from parser import REF_RE, parse_search                    # noqa: E402
+from parser import REF_RE, parse_hierarchy, parse_search, parse_viewer  # noqa: E402
 from store import AlreadyRunning, Manifest                 # noqa: E402
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
@@ -51,13 +55,35 @@ DEFAULT_META = "目錄.md"
 
 
 # ── 基础 ────────────────────────────────────────────────
-def parse_target(target: str) -> str:
-    m = re.search(r"[?&]fond=([A-Za-z0-9]+)", target)
+@dataclass(slots=True)
+class Target:
+    kind: str        # book（?fond=） | ref（资料编号） | img（国立影像 ID）
+    value: str
+
+
+def parse_target(target: str) -> Target:
+    t = target.strip()
+
+    m = re.search(r"[?&]fond=([A-Za-z0-9]+)", t)
     if m:
-        return m.group(1)
-    if REF_RE.fullmatch(target.strip()):
-        return target.strip()
-    raise SystemExit(f"看不懂这个地址，需要 fond 参数或 B 开头的 11 位编号：{target}")
+        return Target("book", m.group(1))
+
+    m = re.search(r"/das/(?:meta|image)/([A-Z]\d{11})", t)
+    if m:
+        return Target("ref", m.group(1))
+
+    if REF_RE.fullmatch(t):
+        return Target("ref", t)
+
+    m = re.search(r"digital\.archives\.go\.jp/img/(\d+)", t)
+    if m:
+        return Target("img", m.group(1))
+
+    raise SystemExit(
+        f"看不懂这个地址：{target}\n"
+        "可以给：检索页链接（含 fond=）、/das/meta/ 链接、11 位资料编号，"
+        "或国立影像页链接（/img/{id}）。"
+    )
 
 
 def fetch_all(client, fond: str) -> tuple[list, int]:
@@ -120,7 +146,7 @@ def dir_refcodes(d: Path, meta_name: str = DEFAULT_META, recursive: bool = True)
 
 # ── probe ───────────────────────────────────────────────
 def cmd_probe(args) -> int:
-    fond = parse_target(args.target)
+    fond = parse_target(args.target).value
     client = make_client(delay=args.delay)
     rows: list[tuple[str, bool, str]] = []
 
@@ -135,9 +161,9 @@ def cmd_probe(args) -> int:
     ok = "レファレンスコード" in html or first.refcode in html
     rows.append(("详情页", ok, "字段齐全" if ok else "读不到字段"))
 
-    from fetcher import resolve_pdf_entry
+    from fetcher import absolutize, viewer_target
     try:
-        entries = resolve_pdf_entry(client, first.refcode)
+        entries = resolve_pdf_entry(client, first.refcode, first.viewer_url)
         rows.append(("阅览页", bool(entries), f"{len(entries)} 个内容项"))
     except Exception as exc:                                # noqa: BLE001
         rows.append(("阅览页", False, str(exc)[:60]))
@@ -146,7 +172,7 @@ def cmd_probe(args) -> int:
     if entries:
         e = entries[0]
         rows.append(("官方 PDF", e.kind == "pdf", f"{e.name}（{e.size or '?'}）"))
-        url = e.path if e.path.startswith("http") else f"{BASE}{e.path}"
+        url = absolutize(viewer_target(first.refcode, first.viewer_url), e.path)
         try:
             r = client.get(url, headers={"Range": "bytes=0-1023"})
             is_pdf = r.status_code in (200, 206) and r.content[:4] == b"%PDF"
@@ -165,7 +191,7 @@ def cmd_probe(args) -> int:
 
 # ── locate（只读，不写任何文件）──────────────────────────
 def cmd_locate(args) -> int:
-    fond = parse_target(args.target)
+    fond = parse_target(args.target).value
     root = _resolve_root(args, load_config())
     if root is None:
         raise SystemExit(
@@ -192,10 +218,49 @@ def _resolve_root(args, cfg: dict) -> Path | None:
     return p if p.is_dir() else None
 
 
+def resolve_book_ref(client, target: Target, args) -> tuple[str, str | None]:
+    """把用户给的入口解析成 (簿冊 ref, 件名 ref 或 None)。"""
+    if getattr(args, "book", None):
+        return args.book, (target.value if target.kind == "ref" else None)
+
+    if target.kind == "book":
+        return target.value, None
+
+    if target.kind == "img":
+        raise SystemExit(
+            "这是国立影像页（/img/{id}），看不出对应的资料编号。\n"
+            "请改用检索页链接或 /das/meta/{编号}。"
+        )
+
+    ref = target.value
+    nodes = parse_hierarchy(client.text(f"{BASE}/das/meta/{ref}"))
+    book_node = next((n for n in reversed(nodes) if n.kind == "ref"), None)
+    if book_node is None or book_node.meta_id == ref:
+        return ref, None
+    return book_node.meta_id, ref
+
+
+def _layers_previews(root: Path, hier_names: list[str], book_title: str,
+                     oldstyle: bool) -> list[tuple[str, str, str]]:
+    """三种建法各算一条完整路径，让用户看路径选，不看数字。"""
+    opts: list[tuple[str, object]] = [("完整階層", "full")]
+    if len(hier_names) >= 2:
+        opts.append((f"建到「{hier_names[-2][:12]}」", len(hier_names) - 1))
+    opts.append(("只建簿冊", "book"))
+
+    out: list[tuple[str, str, str]] = []
+    for i, (label, val) in enumerate(opts, 1):
+        place = build_chain(root, expand_chain(hier_names, book_title, val),
+                            oldstyle=oldstyle)
+        out.append((f"{i}) {label}", str(place.book_dir), f"--layers {val}"))
+    return out
+
+
 def cmd_plan(args) -> int:
-    fond = parse_target(args.target)
+    target = parse_target(args.target)
     cfg = load_config()
     root = _resolve_root(args, cfg)
+    oldstyle = bool(cfg.get("oldstyle_item_names"))
 
     explicit_base: Path | None = None
     # 命令行 --base 优先；只有在没配 root 时才退回配置里的 base
@@ -207,52 +272,82 @@ def cmd_plan(args) -> int:
 
     if explicit_base is None and root is None:
         raise SystemExit(
-            "没有指定 --base，本机也没配史料库根目录。二选一：\n"
+            "没有指定 --base，本机也没配库根目录。二选一：\n"
             '  jacar.py config --root "<史料库最外层目录>"    # 以后自动定位\n'
             '  jacar.py plan <target> --base "<件名级目录>"'
         )
 
     client = make_client(delay=args.delay)
-    records, total = fetch_all(client, fond)
+
+    # 入口：整冊直接给 fond；单件先解析出所属簿冊
+    book_ref, item_ref = resolve_book_ref(client, target, args)
+    fond = book_ref
+
+    records, total = fetch_all(client, book_ref)
     book, items = split_book(records)
     if book is None:
         raise SystemExit("检索页没有任何结果。")
 
+    # 第一问：给的是单件时，先问只下这件还是整冊
+    only = bool(getattr(args, "only_item", False))
+    whole = bool(getattr(args, "whole_book", False))
+    if item_ref and not (only or whole):
+        hit = next((r for r in items if r.refcode == item_ref), None)
+        print(report.render_scope_question(
+            book_ref, book.title, item_ref, hit.title if hit else "", len(items)))
+        return 2
+    if only:
+        if not item_ref:
+            raise SystemExit("--only-item 要配合单件入口使用；现在给的是整冊。")
+        items = [r for r in items if r.refcode == item_ref]
+        if not items:
+            raise SystemExit(f"簿冊 {book_ref} 下找不到这一件：{item_ref}")
+
     warnings: list[str] = []
     locate_info = None
+    notes: list[str] = []
+    layers = getattr(args, "layers", None)
+    hier_names = [n.name for n in book.hierarchy]
 
     if explicit_base is not None:
         base = explicit_base
+        book_dir, notes = resolve_book_dir(base, book.title, override=args.book_dir)
     else:
         # 自动定位：用簿冊标题第一段在库中找同名件名目录
-        res = find_item_dir(root, book.title, [n.name for n in book.hierarchy])
-        if res.kind == "uncertain" and not getattr(args, "accept", False):
+        res = find_item_dir(root, book.title, hier_names)
+        if res.kind == "ambiguous" or (res.kind == "uncertain" and not args.accept):
             print(report.render_locate(res, root, fond=fond, book_title=book.title))
             return 2
-        if res.kind == "ambiguous":
-            print(report.render_locate(res, root, fond=fond, book_title=book.title))
-            return 2
-        if res.kind == "missing":
-            allow_new = getattr(args, "create_missing", False)
-            if not allow_new or res.suggested_parent is None:
-                print(report.render_locate(res, root, fond=fond, book_title=book.title))
-                return 2
-            base = res.suggested_parent / sanitize(
-                to_old_style(res.item_name) if cfg.get("oldstyle_item_names") else res.item_name
-            )
-            warnings.append(f"「{res.item_name}」目录不存在，按 --create-missing 新建")
-        else:
+        if res.kind in ("found", "uncertain"):
             base = res.base
-        locate_info = {
-            "mode": "auto",
-            "root": str(root),
-            "item_name": res.item_name,
-            "base": str(base),
-            "why": ("，" + "；".join(res.notes)) if res.notes else "",
-        }
+            book_dir, notes = resolve_book_dir(base, book.title, override=args.book_dir)
+            locate_info = {
+                "mode": "auto",
+                "root": str(root),
+                "item_name": res.item_name,
+                "base": str(base),
+                "why": ("，" + "；".join(res.notes)) if res.notes else "",
+            }
+        else:
+            # 第二问：目录不存在，问往上建几层
+            if not layers:
+                print(report.render_layers_question(
+                    _layers_previews(root, hier_names, book.title, oldstyle)))
+                return 2
+            place = build_chain(root, expand_chain(hier_names, book.title, layers),
+                                oldstyle=oldstyle)
+            book_dir, base = place.book_dir, place.item_dir
+            notes = [f"新建 {len(place.created)} 级目录"] if place.created else []
+            warnings.append(f"按 --layers {layers} 在库里新建")
+            locate_info = {
+                "mode": "built",
+                "root": str(root),
+                "layers": str(layers),
+                "base": str(base),
+                "book_dir": str(book_dir),
+            }
 
     profile = load_profile(args.profiles or DEFAULT_PROFILES, fond)
-    book_dir, notes = resolve_book_dir(base, book.title, override=args.book_dir)
 
     if not book_dir.exists():
         warnings.append(f"「{book_dir.name}」还不存在，会新建")
@@ -309,6 +404,7 @@ def cmd_plan(args) -> int:
             "dir_name": name,
             "dir": str(d),
             "flat": is_flat,
+            "viewer_url": r.viewer_url,
             "pdf_name": pdf_name,
             "pdf": str(d / pdf_name),
             "pages": r.summary.get("規模") or r.summary.get("画像数") or "",
@@ -320,8 +416,9 @@ def cmd_plan(args) -> int:
     book_existing = existing_refcodes(book_dir)
     plan = {
         "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "schema": 2,
+        "schema": 3,
         "locate": locate_info,
+        "meta_only": bool(getattr(args, "meta_only", False)),
         "source_url": f"{BASE}/aj/search?fond={fond}",
         "fond": fond,
         "book_title": book.title,
@@ -374,8 +471,9 @@ def cmd_run(args) -> int:
                 ref_to_dir.setdefault(r, d)
 
     stats = {"dirs": 0, "downloaded": 0, "pdf": 0, "csv": 0, "skipped": 0,
-             "failed": [], "elapsed": ""}
+             "no_pdf": [], "dups": 0, "failed": [], "elapsed": ""}
     t0 = time.monotonic()
+    seen_content: dict[str, Path] = {}
 
     try:
         with Manifest(root) as mf:
@@ -420,17 +518,67 @@ def cmd_run(args) -> int:
                         d.mkdir(parents=True, exist_ok=True)
                         stats["dirs"] += 1
 
-                    pdf_path, official, size = download_pdf(client, ref, d)
+                    viewer = it.get("viewer_url")
+
+                    if plan.get("meta_only"):
+                        meta_path = d / plan["meta_name"]
+                        chars = write_meta_md(client, ref, meta_path)
+                        mf.mark_item(ref, fond=plan["fond"], dir=str(d),
+                                     title_raw=it["title"], state="meta")
+                        print(f"{tag} {it['dir_name'][:36]}  仅著录 {chars} 字")
+                        continue
+
+                    viewer_page = viewer_target(ref, viewer)
+                    all_e = parse_viewer(client.text(viewer_page))
+                    pdfs = [e for e in all_e if e.kind == "pdf" and e.path]
+                    canv = [e for e in all_e if e.kind == "iiifcanvas" and e.path]
+
+                    if not pdfs and not canv:
+                        stats["no_pdf"].append((ref, it["title"]))
+                        mf.mark_item(ref, fond=plan["fond"], dir=str(d), state="no_pdf")
+                        print(f"{tag} {it['dir_name'][:36]}  没有影像，跳过")
+                        continue
+
+                    # 内容去重：不同 refcode 指向同一份影像时只下一次
+                    sig = pdfs[0].path if pdfs else canv[0].path.rsplit("/iiif/", 1)[0]
+                    if sig in seen_content:
+                        stats["dups"] += 1
+                        mf.mark_item(ref, fond=plan["fond"], dir=str(d), state="dup",
+                                     dup_of=str(seen_content[sig]))
+                        print(f"{tag} {it['dir_name'][:36]}  与已下内容相同，跳过")
+                        continue
+
+                    wanted = it.get("pdf_name") or f"{it['dir_name']}.pdf"
+                    if pdfs:
+                        pdf_path, official, size, new = fetch_pdf(
+                            client, pdfs[0], d,
+                            viewer_url=viewer or "", refcode=ref, key=ref,
+                        )
+                    else:
+                        label = it["dir_name"][:30]
+
+                        def _prog(i, n, _tag=tag, _label=label):
+                            print(f"{_tag} {_label}  第 {i}/{n} 页", end="\r", flush=True)
+
+                        pdf_path, official, size, new = fetch_canvas_pdf(
+                            client, canv, d, origin=origin_of(viewer_page),
+                            official=wanted, progress=_prog,
+                        )
+                        print(" " * 60, end="\r")
+                    seen_content[sig] = pdf_path
+
                     pdf_name = it.get("pdf_name") or f"{it['dir_name']}.pdf"
                     target = d / pdf_name
                     if target.exists() and target.stat().st_size == size:
-                        pdf_path.unlink(missing_ok=True)   # 同内容，保留已有
+                        if pdf_path != target:
+                            pdf_path.unlink(missing_ok=True)   # 同内容，保留已有
                     elif pdf_path != target:
                         if target.exists():
                             target.unlink()                # 同一条目重下，覆盖旧件
                         pdf_path.rename(target)
                     stats["pdf"] += 1
-                    stats["downloaded"] += 1
+                    if new:
+                        stats["downloaded"] += 1
 
                     meta_path = d / plan["meta_name"]
                     chars = write_meta_md(client, ref, meta_path)
@@ -695,6 +843,16 @@ def main() -> int:
                    help="件名目录不存在时，允许按建议位置新建")
     p.add_argument("--accept", action="store_true",
                    help="自动定位与階層有出入时，仍按定位结果继续")
+    p.add_argument("--only-item", action="store_true",
+                   help="给的是单件时，只下这一件")
+    p.add_argument("--whole-book", action="store_true",
+                   help="给的是单件时，下它所属的整冊")
+    p.add_argument("--layers", default=None, metavar="full|N|book",
+                   help="新建时往上建几层：full 全部 / book 只建簿冊 / N 建到第 N 级")
+    p.add_argument("--book", default=None, metavar="编号",
+                   help="直接指定簿冊编号，跳过从件名推断")
+    p.add_argument("--meta-only", action="store_true",
+                   help="只写目錄.md 与清单，不下载 PDF")
     p.add_argument("--book-dir", default=cfg.get("book_dir"),
                    help="直接指定簿冊目录，覆盖自动推导")
     p.add_argument("--csv-name", default=cfg.get("csv_name", DEFAULT_CSV))
