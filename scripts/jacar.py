@@ -427,8 +427,9 @@ def cmd_plan(args) -> int:
                 tail_rule=bool(profile.get("tail_rule", False)),
                 zero_prefix=bool(profile.get("zero_prefix", True)),
             )
-            pdf_name = sanitize(body) + ".pdf"
-            pdf_name, pdf_truncated = fit_name(pdf_name, args.max_name_bytes)
+            # 先截断标题正文，再补后缀，避免把 ".pdf" 一并截掉
+            stem, pdf_truncated = fit_name(sanitize(body), max(1, args.max_name_bytes - 4))
+            pdf_name = stem + ".pdf"
             if pdf_truncated:
                 warnings.append(f"PDF 名超长已截断：{r.title[:30]}…")
             if pdf_name == ".pdf":
