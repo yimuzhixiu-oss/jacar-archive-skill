@@ -83,10 +83,6 @@ def now() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-class AlreadyRunning(RuntimeError):
-    pass
-
-
 class Manifest:
     def __init__(self, base: Path | str):
         self.base = Path(base)
@@ -139,6 +135,3 @@ class Manifest:
         rec.update(fields)
         rec["updated_at"] = now()
         self.save()
-
-    def done_items(self) -> dict[str, dict]:
-        return {k: v for k, v in self.data["items"].items() if v.get("state") == "done"}

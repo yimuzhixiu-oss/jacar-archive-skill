@@ -86,16 +86,38 @@ def parse_target(target: str) -> Target:
     )
 
 
+def _unique_path(path: Path) -> Path:
+    """同名文件已存在时，给一个带序号的新名字，避免覆盖。"""
+    if not path.exists():
+        return path
+    stem, suffix = path.stem, path.suffix
+    i = 2
+    while True:
+        cand = path.with_name(f"{stem} ({i}){suffix}")
+        if not cand.exists():
+            return cand
+        i += 1
+
+
 def fetch_all(client, fond: str) -> tuple[list, int]:
     records, total, page = [], 0, 1
+    drift: list[str] = []
     while True:
         html = client.text(f"{BASE}/aj/search?fond={fond}&page={page}")
         sp = parse_search(html, page)
         records.extend(sp.records)
+        drift.extend(sp.drift)
         total = sp.total
         if not sp.has_next or page >= sp.last_page:
             break
         page += 1
+
+    if drift:
+        print(f"⚠ 解析时有 {len(drift)} 处异常，结果可能不全：")
+        for d in drift[:5]:
+            print(f"  · {d}")
+        if len(drift) > 5:
+            print(f"  …… 另有 {len(drift) - 5} 处，页面结构可能变了")
     return records, total
 
 
@@ -136,7 +158,7 @@ def dir_refcodes(d: Path, meta_name: str = DEFAULT_META, recursive: bool = True)
     if meta.is_file():
         try:
             txt = meta.read_text(encoding="utf-8", errors="replace")
-            m = re.search(r"レファレンスコード\s*\n+\s*(B\d{11})", txt)
+            m = re.search(r"レファレンスコード[\s\S]{0,60}?([A-Z]\d{11})", txt)
             if m:
                 out.add(m.group(1))
         except OSError:
@@ -372,9 +394,10 @@ def cmd_plan(args) -> int:
 
     scoped = items[: args.limit] if args.limit else items
 
-    # 第一遍：只算目录名，为「父项补零」准备整册上下文
+    # 第一遍：按**整册全量**算目录名。「父项补零」依赖兄弟项，
+    # 若只拿截取后的子集算，试跑会建「2.」而全量跑建「2.0」，成为两个目录。
     base_names: list[str] = []
-    for r, n in zip(scoped, compose_book_names(scoped, profile)):
+    for r, n in zip(items, compose_book_names(items, profile)):
         n = sanitize(n)
         n, truncated = fit_name(n, args.max_name_bytes)
         if truncated:
@@ -382,7 +405,7 @@ def cmd_plan(args) -> int:
         base_names.append(n)
 
     # 同册里存在 X.N 子项时，把 X. 补成 X.0
-    names = apply_parent_padding(base_names)
+    names = apply_parent_padding(base_names)[: len(scoped)]
 
     plans, taken = [], set()
     for r, name in zip(scoped, names):
@@ -518,6 +541,8 @@ def cmd_run(args) -> int:
                     stats["csv"] = 1
                     stats["downloaded"] += 1
                     print(f"清单已导出：{csv_path.name}（{rows} 行）")
+                except RateLimited:
+                    raise
                 except Exception as exc:                    # noqa: BLE001
                     stats["failed"].append((plan["fond"], "材料清单", str(exc)[:60]))
 
@@ -528,8 +553,14 @@ def cmd_run(args) -> int:
                 d = ref_to_dir.get(ref) or Path(it["dir"])
                 tag = f"[{i}/{total}]"
 
-                # 实时判幂等：目录里能认定该 refcode，且目錄.md 在，才跳过
+                # 实时判幂等：上次已判定过的（完成／内容重复／无影像）直接跳过，
+                # 否则看目录里能否认出该 refcode
                 is_flat = bool(it.get("flat"))
+                prev_state = ((mf.data.get("items") or {}).get(ref) or {}).get("state")
+                if prev_state in ("done", "dup", "no_pdf"):
+                    stats["skipped"] += 1
+                    print(f"{tag} {it['dir_name'][:36]}  上次已处理（{prev_state}），跳过")
+                    continue
                 already = d.is_dir() and (
                     ref in dir_refcodes(d, plan["meta_name"], not is_flat)
                 )
@@ -539,13 +570,12 @@ def cmd_run(args) -> int:
                     continue
 
                 try:
-                    if not d.is_dir():
-                        d.mkdir(parents=True, exist_ok=True)
-                        stats["dirs"] += 1
-
                     viewer = it.get("viewer_url")
 
                     if plan.get("meta_only"):
+                        if not d.is_dir():
+                            d.mkdir(parents=True, exist_ok=True)
+                            stats["dirs"] += 1
                         meta_path = d / plan["meta_name"]
                         chars = write_meta_md(client, ref, meta_path)
                         mf.mark_item(ref, fond=plan["fond"], dir=str(d),
@@ -573,6 +603,11 @@ def cmd_run(args) -> int:
                         print(f"{tag} {it['dir_name'][:36]}  与已下内容相同，跳过")
                         continue
 
+                    # 确认有东西可下、且不是重复内容，才真正建目录
+                    if not d.is_dir():
+                        d.mkdir(parents=True, exist_ok=True)
+                        stats["dirs"] += 1
+
                     wanted = it.get("pdf_name") or f"{it['dir_name']}.pdf"
                     if pdfs:
                         pdf_path, official, size, new = fetch_pdf(
@@ -594,13 +629,19 @@ def cmd_run(args) -> int:
 
                     pdf_name = it.get("pdf_name") or f"{it['dir_name']}.pdf"
                     target = d / pdf_name
-                    if target.exists() and target.stat().st_size == size:
-                        if pdf_path != target:
-                            pdf_path.unlink(missing_ok=True)   # 同内容，保留已有
-                    elif pdf_path != target:
+                    if pdf_path != target:
                         if target.exists():
-                            target.unlink()                # 同一条目重下，覆盖旧件
-                        pdf_path.rename(target)
+                            if target.stat().st_size == size:
+                                pdf_path.unlink(missing_ok=True)   # 同内容，保留已有
+                            else:
+                                # 内容不同：绝不静默覆盖，改名另存并告警
+                                alt = _unique_path(target)
+                                pdf_path.rename(alt)
+                                print(f"{tag} {it['dir_name'][:30]}  已有同名 PDF 且内容不同，"
+                                      f"另存为「{alt.name}」")
+                                target = alt
+                        else:
+                            pdf_path.rename(target)
                     stats["pdf"] += 1
                     if new:
                         stats["downloaded"] += 1
@@ -612,6 +653,8 @@ def cmd_run(args) -> int:
                     mf.mark_item(ref, fond=plan["fond"], dir=str(d), pdf=str(target),
                                  official=official, pdf_bytes=size, pages=it.get("pages"),
                                  meta=str(meta_path), title_raw=it["title"], state="done")
+                except RateLimited:
+                    raise
                 except Exception as exc:                    # noqa: BLE001
                     stats["failed"].append((ref, it["title"], str(exc)[:80]))
                     mf.mark_item(ref, fond=plan["fond"], state="failed", error=str(exc)[:200])
@@ -674,7 +717,7 @@ def cmd_rename_pdfs(args) -> int:
             continue
         txt = meta.read_text(encoding="utf-8", errors="replace")
         mt = re.search(r"件名標題\s*\n+\s*(.+)", txt)
-        mr = re.search(r"レファレンスコード\s*\n+\s*(B\d{11})", txt)
+        mr = re.search(r"レファレンスコード[\s\S]{0,60}?([A-Z]\d{11})", txt)
         if not (mt and mr):
             continue
         new = sanitize(compose_title_body(
@@ -873,7 +916,7 @@ def main() -> int:
                    help="件名级目录；不传则按库根目录自动定位")
     p.add_argument("--root", default=None, help="史料库最外层目录，覆盖配置")
     p.add_argument("--create-missing", action="store_true",
-                   help="件名目录不存在时，允许按建议位置新建")
+                   help="（已弃用，保留兼容）现在由 --layers 决定是否新建及建几层")
     p.add_argument("--accept", action="store_true",
                    help="自动定位与階層有出入时，仍按定位结果继续")
     p.add_argument("--only-item", action="store_true",

@@ -136,35 +136,59 @@ def fetch_canvas_pdf(
     *,
     origin: str,
     official: str,
+    key: str = "",
     width: int = 0,
     progress=None,
 ) -> tuple[Path, str, int, bool]:
     """把逐页 IIIF 影像合成一个 PDF（国立「纯图片型」记录走这条路）。
 
-    jp2 原图是 4960×3488，逐页拉全尺寸会把内存吃光，所以按需向 IIIF 服务
-    要指定宽度的 JPEG（`/full/{width},/0/default.jpg`），版面仍是原扫描页。
-    页数多时自动降一档宽度。
+    jp2 原图 4960×3488，按需向 IIIF 服务要指定宽度的 JPEG。
+    三件事保证不白干活：已合成过就直接返回；每页先落缓存，中途失败重跑只补缺的页；
+    最后写 .part 再原子替换，半截文件不会被当成成品。
     """
+    import shutil
+
     from PIL import Image
 
     n = len(entries)
     if not width:
         width = 1600 if n <= 100 else 1100
 
-    images = []
+    out = dest_dir / official
+    if out.is_file() and out.stat().st_size > 0:
+        return out, official, out.stat().st_size, False
+
+    cache = dest_dir / f".{key or 'pages'}.pages"
+    cache.mkdir(parents=True, exist_ok=True)
+
+    pages: list[Path] = []
     for i, e in enumerate(entries, 1):
-        rel = f"{e.path}/full/{width},/0/default.jpg" if e.path.endswith(".jp2") else e.path
-        url = rel if rel.startswith("http") else urljoin(origin, rel)
-        resp = client.get(url)
-        images.append(Image.open(io.BytesIO(resp.content)).convert("RGB"))
+        p = cache / f"{i:04d}.jpg"
+        if not (p.is_file() and p.stat().st_size > 0):
+            rel = (f"{e.path}/full/{width},/0/default.jpg"
+                   if e.path.endswith(".jp2") else e.path)
+            url = rel if rel.startswith("http") else urljoin(origin, rel)
+            resp = client.get(url)
+            resp.raise_for_status()
+            p.write_bytes(resp.content)
+        pages.append(p)
         if progress:
             progress(i, n)
 
-    out = dest_dir / official
+    images = []
+    for p in pages:
+        with Image.open(p) as im:
+            images.append(im.convert("RGB"))
+
+    tmp = dest_dir / f".{key or 'pages'}.part"
     if len(images) == 1:
-        images[0].save(out, "PDF", resolution=150)
+        images[0].save(tmp, "PDF", resolution=150)
     else:
-        images[0].save(out, "PDF", save_all=True, append_images=images[1:], resolution=150)
+        images[0].save(tmp, "PDF", save_all=True, append_images=images[1:], resolution=150)
+    tmp.replace(out)
+    for im in images:
+        im.close()
+    shutil.rmtree(cache, ignore_errors=True)
     return out, official, out.stat().st_size, True
 
 

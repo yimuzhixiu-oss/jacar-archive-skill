@@ -84,7 +84,7 @@ def item_refcode(d: Path) -> str | None:
                 txt = f.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            m = re.search(r"レファレンスコード\s*\n+\s*(B\d{11})", txt)
+            m = re.search(r"レファレンスコード[\s\S]{0,60}?([A-Z]\d{11})", txt)
             if m:
                 return m.group(1)
             m = REF_RE.search(txt)

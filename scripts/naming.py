@@ -41,6 +41,17 @@ ILLEGAL = {
     '"': "＂", "<": "＜", ">": "＞", "|": "｜",
 }
 
+# Windows 设备名，即使带扩展名也不能用作文件名
+RESERVED_NAMES = (
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+
+def _is_reserved(name: str) -> bool:
+    return name.split(".")[0].strip().upper() in RESERVED_NAMES
+
 
 def nfc(s: str) -> str:
     return unicodedata.normalize("NFC", s)
@@ -285,10 +296,14 @@ def sanitize(name: str, *, collapse_spaces: bool = True) -> str:
             continue
         else:
             out.append(ch)
-    s = "".join(out).strip(" \u3000")
-    s = s.rstrip(".")
+    s = "".join(out)
     if collapse_spaces:
         s = re.sub(r"[ \u3000]{2,}", " ", s)
+    # 结尾的空格与点在 Windows 上会被静默丢弃，导致磁盘名与打印名不一致，
+    # 所以两者一起剥，且要反复剥（「标题 . 」剥完点又露出空格）
+    s = s.strip(" \u3000").rstrip(" .\u3000").strip(" \u3000")
+    if s and _is_reserved(s):
+        s = "_" + s
     return s
 
 

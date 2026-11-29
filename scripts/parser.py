@@ -97,6 +97,7 @@ def parse_search(html: str, page_no: int = 1) -> SearchPage:
             kind_el = row.select_one(".cmn-category-label__text")
             title_el = row.select_one(".result-header__title")
             if title_el is None:
+                drift.append(f"第 {idx} 行没有标题，已跳过")
                 continue
             title = clean(title_el.get_text("", strip=True))
 
@@ -110,6 +111,7 @@ def parse_search(html: str, page_no: int = 1) -> SearchPage:
                 m = REF_RE.search(row.get_text(" ", strip=True))
                 refcode = m.group(0) if m else ""
             if not refcode:
+                drift.append(f"第 {idx} 行取不到编号，已跳过：{title[:20]}")
                 continue
 
             summary = {}
