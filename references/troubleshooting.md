@@ -2,7 +2,7 @@
 
 | 现象 | 原因 | 处置 |
 | --- | --- | --- |
-| 解析出 0 条 | 站点改版，主选择器失效 | `parser.py` 会降级为全页扫 `B\d{11}` 并写 `STRUCTURE_DRIFT`；对照 `site-structure.md` 修选择器 |
+| 解析出 0 条 | 站点改版，主选择器失效 | `parser.py` 发现页面声明有总数却一行都解析不到时抛 `ParseDrift`，CLI 打印中文报错并以 `exit 5` 停止；对照 `site-structure.md` 修选择器 |
 | 检索结果总数读不到 | `.count-number[data-count]` 变了 | 回退读 `data-count` 属性；再不行以本页条数代替并报警 |
 | `HTTP 429` | 请求过快 | 自动退避 30/60/120 秒，三次后整批停。改 `--delay 30` 再跑 |
 | `HTTP 403` | 被拒绝 | 立即停止，不要重试刷。隔几小时或换网络 |

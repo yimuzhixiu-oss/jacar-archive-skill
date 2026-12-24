@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import time
+import re
 
 import requests
 
@@ -23,6 +24,19 @@ UA = (
 
 class RateLimited(RuntimeError):
     """站点限流，整批应立即停止而不是继续重试。"""
+
+
+def header_value(resp: requests.Response, name: str) -> str | None:
+    """大小写不敏感地取响应头，兼容普通 dict 与 requests 响应。"""
+    headers = getattr(resp, "headers", None) or {}
+    try:
+        items = headers.items()
+    except AttributeError:
+        return None
+    for key, val in items:
+        if str(key).lower() == name.lower():
+            return str(val)
+    return None
 
 
 class JacarClient:
@@ -67,16 +81,28 @@ class JacarClient:
 
             if resp.status_code in (429, 503):
                 if attempt >= self.retries:
+                    resp.close()
                     raise RateLimited(
                         f"{resp.status_code} 连续 {self.retries + 1} 次，站点疑似限流，建议隔一段时间再跑"
                     )
+                resp.close()
                 wait = 30 * (2 ** attempt)
                 print(f"  ! {resp.status_code} 限流，等待 {wait}s 后重试（第 {attempt + 1} 次）")
                 time.sleep(wait)
                 continue
 
             if resp.status_code in (403,):
+                resp.close()
                 raise RateLimited(f"403 拒绝访问：{url}")
+
+            if resp.status_code in (500, 502, 504):
+                if attempt >= self.retries:
+                    return resp
+                resp.close()
+                wait = 2 ** attempt
+                print(f"  ! {resp.status_code} 服务端瞬时错误，等待 {wait}s 后重试（第 {attempt + 1} 次）")
+                time.sleep(wait)
+                continue
 
             return resp
         raise last_exc  # pragma: no cover
@@ -102,21 +128,95 @@ class JacarClient:
         dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
         existing = dest.stat().st_size if (resume and dest.exists()) else 0
-        headers = {"Range": f"bytes={existing}-"} if existing else {}
 
-        resp = self.get(url, headers=headers, stream=True)
-        if existing and resp.status_code == 200:
-            existing = 0  # 服务器不支持 Range，从头来
-        resp.raise_for_status()
+        attempt = 0
+        restarted_416 = False
+        last_error: Exception | None = None
 
-        mode = "ab" if existing else "wb"
-        total = existing
-        with open(dest, mode) as fh:
-            for block in resp.iter_content(chunk):
-                if block:
-                    fh.write(block)
-                    total += len(block)
-        return total
+        def _parse_content_length(resp: requests.Response) -> int | None:
+            raw = header_value(resp, "Content-Length")
+            if raw is None:
+                return None
+            try:
+                value = int(str(raw).strip())
+            except (TypeError, ValueError):
+                return None
+            return value if value >= 0 else None
+
+        def _parse_content_range_total(resp: requests.Response) -> int | None:
+            raw = header_value(resp, "Content-Range") or ""
+            m = re.match(r"bytes\s+\d+-\d+/(\d+|\*)", str(raw).strip())
+            if not m or m.group(1) == "*":
+                return None
+            return int(m.group(1))
+
+        def _on_failure(exc: Exception) -> None:
+            nonlocal attempt, existing, last_error
+            last_error = exc
+            if attempt >= self.retries:
+                raise exc
+            attempt += 1
+            if resume and dest.exists():
+                existing = dest.stat().st_size
+            else:
+                existing = 0
+
+        while True:
+            headers = {"Range": f"bytes={existing}-"} if existing else {}
+            resp = self.get(url, headers=headers, stream=True)
+
+            with resp:
+                if existing and resp.status_code == 416 and not restarted_416:
+                    resp.close()
+                    existing = 0
+                    restarted_416 = True
+                    dest.unlink(missing_ok=True)
+                    continue
+
+                resp.raise_for_status()
+                status = resp.status_code
+                if existing and status == 200:
+                    existing = 0  # 服务器不支持 Range，从头来
+
+                mode = "ab" if existing else "wb"
+                total = existing
+                written = 0
+                content_length = _parse_content_length(resp)
+                range_total = _parse_content_range_total(resp) if status == 206 else None
+
+                stream_error: requests.RequestException | None = None
+                try:
+                    with open(dest, mode) as fh:
+                        for block in resp.iter_content(chunk):
+                            if block:
+                                fh.write(block)
+                                written += len(block)
+                                total += len(block)
+                except requests.RequestException as exc:
+                    stream_error = exc
+
+                if stream_error is not None:
+                    _on_failure(stream_error)
+                    continue
+
+                if status == 200:
+                    if content_length is not None and written != content_length:
+                        _on_failure(RuntimeError(
+                            f"下载被截断：Content-Length={content_length}，实际写入 {written} 字节"
+                        ))
+                        continue
+                elif status == 206:
+                    if content_length is not None and written != content_length:
+                        _on_failure(RuntimeError(
+                            f"续传被截断：Content-Length={content_length}，实际写入 {written} 字节"
+                        ))
+                        continue
+                    if range_total is not None and total != range_total:
+                        _on_failure(RuntimeError(
+                            f"续传后文件不完整：应为 {range_total} 字节，实际 {total} 字节"
+                        ))
+                        continue
+                return total
 
 
 def make_client(delay: float = 3.0, retries: int = 3, timeout: int = 60) -> JacarClient:

@@ -42,15 +42,30 @@ def _scan(root: Path, max_depth: int, extra_skip: set[str] | None) -> list[Path]
     return out
 
 
-def _filter_by_hierarchy(cands: list[Path], hierarchy: list[str]) -> list[Path]:
+def _filter_by_hierarchy(cands: list[Path], hierarchy: list[str], root: Path) -> list[Path]:
     """多个同名时，用階層最后两级（類、項）挑父目录对得上的。"""
     hints = [hier_key(h) for h in hierarchy[-2:] if h and hier_key(h)]
     if not hints:
         return cands
     out: list[Path] = []
     for c in cands:
-        parents = [hier_key(p.name) for p in c.parents]
-        if any(h in pk or pk in h for h in hints for pk in parents if pk):
+        try:
+            parents = [hier_key(p) for p in c.relative_to(root).parent.parts]
+        except ValueError:
+            continue
+        matched = False
+        for h in hints:
+            for pk in parents:
+                if not h or not pk:
+                    continue
+                if h == pk or (
+                    len(h) >= 2 and len(pk) >= 2 and (h in pk or pk in h)
+                ):
+                    matched = True
+                    break
+            if matched:
+                break
+        if matched:
             out.append(c)
     return out
 
@@ -106,7 +121,7 @@ def find_item_dir(
                             [f"库里「{cands[0].name}」只此一处"], None, mm)
 
     if len(cands) > 1:
-        filtered = _filter_by_hierarchy(cands, hierarchy)
+        filtered = _filter_by_hierarchy(cands, hierarchy, root)
         if len(filtered) == 1:
             mm = _level_mismatches(filtered[0], root, hierarchy)
             return LocateResult("uncertain" if mm else "found", filtered[0], cands, item,
@@ -175,6 +190,7 @@ def build_chain(
     names: list[str],
     *,
     oldstyle: bool = False,
+    max_name_bytes: int = 240,
 ) -> Placement:
     """从 root 逐级下钻；已有目录复用，缺的记入 created（本函数不建目录）。"""
     cur = root
@@ -184,7 +200,7 @@ def build_chain(
 
     for raw in names:
         name = sanitize(to_old_style(raw) if oldstyle else raw)
-        name, _ = fit_name(name, 240)
+        name, _ = fit_name(name, max_name_bytes)
         if not name:
             continue
         hit = match_existing(cur, name, key=hier_key)

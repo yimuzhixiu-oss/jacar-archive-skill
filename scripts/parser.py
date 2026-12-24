@@ -15,7 +15,8 @@ from bs4 import BeautifulSoup
 REF_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z]\d{11}(?![0-9])")
 # 階層里的容器节点（CA…／BA…）：2 字母 + 10 位，与资料编号互不重叠
 NODE_RE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2}\d{10}(?![0-9])")
-DATE_RE = re.compile(r"data-count=\"(\d+)\"")
+COUNT_RE = re.compile(r"data-count=\"(\d+)\"")
+DATE_RE = COUNT_RE  # 兼容旧名称
 
 
 class ParseDrift(RuntimeError):
@@ -89,8 +90,26 @@ def parse_search(html: str, page_no: int = 1) -> SearchPage:
     soup = BeautifulSoup(html, "html.parser")
     drift: list[str] = []
 
+    # 先算 total：即使行选择器整个失效，只要页面声明有结果就必须报漂移
+    cnt = soup.select_one(".archive-result-header__count-total .count-number[data-count]")
+    total: int | None = None
+    if cnt and cnt.get("data-count"):
+        try:
+            total = int(cnt["data-count"])
+        except (TypeError, ValueError):
+            total = None
+    if total is None:
+        m = COUNT_RE.search(html)
+        if m:
+            total = int(m.group(1))
+
     rows = soup.select("li.archive-result-table__body-item")
     records: list[Record] = []
+
+    if not rows and total is not None and total > 0:
+        raise ParseDrift(
+            f"检索页显示 {total} 条结果，却一行都没解析到；页面结构可能变了。"
+        )
 
     if rows:
         for idx, row in enumerate(rows, 1):
@@ -150,27 +169,10 @@ def parse_search(html: str, page_no: int = 1) -> SearchPage:
                     row_no=idx,
                 )
             )
-    else:
-        # 没有行时先看总数：有结果却解析不到 = 结构漂移，不能静默返回空列表
-        cnt0 = soup.select_one(".archive-result-header__count-total .count-number")
-        raw_total = int(cnt0["data-count"]) if (cnt0 and cnt0.get("data-count")) else 0
-        if raw_total > 0:
-            raise ParseDrift(
-                f"检索页显示 {raw_total} 条结果，却一行都没解析到；页面结构可能变了。"
-            )
-
     # 总数与分页
-    total = 0
-    cnt = soup.select_one(".archive-result-header__count-total .count-number")
-    if cnt and cnt.get("data-count"):
-        total = int(cnt["data-count"])
-    else:
-        m = DATE_RE.search(html)
-        if m:
-            total = int(m.group(1))
-        else:
-            total = len(records)
-            drift.append("未能读到检索结果总数，以本页条数代替")
+    if total is None:
+        total = len(records)
+        drift.append("未能读到检索结果总数，以本页条数代替")
 
     nums = [int(a.get_text(strip=True)) for a in soup.select("nav.pager a.pager__num")
             if a.get_text(strip=True).isdigit()]
@@ -257,7 +259,11 @@ def parse_meta(html: str) -> dict[str, str]:
         if "引用例" in out:
             break
     if "引用例" not in out:
-        m = re.search(r"「[^」]{1,300}」JACAR\(アジア歴史資料センター\)Ref\.[A-Z]\d{11}[^<\n]{0,300}", html)
+        text = soup.get_text(" ", strip=False)
+        m = re.search(
+            r"「.+?」\s*JACAR\s*\(アジア歴史資料センター\)\s*Ref\.\s*[A-Z]\d{11}[^\n]{0,300}",
+            text,
+        )
         if m:
             out["引用例"] = clean(re.sub(r"\s+", " ", m.group(0)))
 
@@ -272,35 +278,85 @@ def _extract_js_array(html: str, varname: str) -> list | None:
         idx = html.find(varname)
         if idx < 0:
             return None
-    start = html.find("[", idx)
-    if start < 0:
+
+    n = len(html)
+
+    # 找数组起始 '[' 时也要跳过字符串与注释，避免注释里的 '[' 被误认为起点
+    i = idx
+    while i < n and html[i] != "[":
+        ch = html[i]
+        if ch in "\"'":
+            quote = ch
+            i += 1
+            while i < n:
+                if html[i] == "\\":
+                    i += 2
+                    continue
+                if html[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n:
+            nxt = html[i + 1]
+            if nxt == "/":
+                nl = html.find("\n", i + 2)
+                i = n if nl < 0 else nl + 1
+                continue
+            if nxt == "*":
+                end = html.find("*/", i + 2)
+                i = n if end < 0 else end + 2
+                continue
+        i += 1
+    if i >= n:
         return None
+    start = i
 
     depth = 0
     in_str = False
     quote = ""
     esc = False
-    for i in range(start, len(html)):
+    i = start
+    buf: list[str] = []
+    while i < n:
         ch = html[i]
         if in_str:
+            buf.append(ch)
             if esc:
                 esc = False
             elif ch == "\\":
                 esc = True
             elif ch == quote:
                 in_str = False
+            i += 1
             continue
         if ch in "\"'":
             in_str, quote = True, ch
-        elif ch == "[":
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n:
+            nxt = html[i + 1]
+            if nxt == "/":
+                nl = html.find("\n", i + 2)
+                i = n if nl < 0 else nl + 1
+                buf.append("\n")
+                continue
+            if nxt == "*":
+                end = html.find("*/", i + 2)
+                i = n if end < 0 else end + 2
+                continue
+        buf.append(ch)
+        if ch == "[":
             depth += 1
         elif ch == "]":
             depth -= 1
             if depth == 0:
                 try:
-                    return json.loads(html[start: i + 1])
+                    return json.loads("".join(buf))
                 except json.JSONDecodeError:
                     return None
+        i += 1
     return None
 
 
@@ -323,9 +379,20 @@ def parse_viewer(html: str) -> list[ViewerEntry]:
 
         cid = str(item.get("id") or item.get("contentId") or "")
         name = item.get("contentName") or item.get("name") or ""
-        kind = (item.get("type") or item.get("format") or "").lower()
+        raw_type = str(item.get("type") or "").strip().lower()
+        fmt = str(item.get("format") or "").strip().lower()
+        path_l = path.lower()
+        kind = raw_type or fmt
         if "pdf" in kind:
             kind = "pdf"
+        elif "iiif" in kind:
+            kind = "iiifcanvas"
+        elif (
+            not raw_type
+            and "image" in fmt
+            and (path_l.endswith(".jp2") or "/iiif/" in path_l)
+        ):
+            kind = "iiifcanvas"
         elif "image" in kind or kind.endswith(("jpg", "jpeg", "png", "tif", "tiff")):
             kind = "image"
 

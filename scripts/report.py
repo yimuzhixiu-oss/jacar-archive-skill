@@ -8,13 +8,6 @@ from __future__ import annotations
 from pathlib import Path
 
 
-def _rel(p: Path, base: Path) -> str:
-    try:
-        return str(p.relative_to(base))
-    except ValueError:
-        return str(p)
-
-
 def render_scope_question(
     book_ref: str,
     book_title: str,
@@ -45,8 +38,10 @@ def render_layers_question(previews: list[tuple[str, str, str]]) -> str:
         L.append(f"  {label}")
         L.append(f"    {path}")
         L.append(f"    → {flag}\n")
-    L.append("看路径选，不用管数字。定好后带上 --layers 和 --create-missing 重跑，")
-    L.append("或者先把目录建好再用 --base 指过来。")
+    L.append(
+        "看路径选，不用管数字。定好后带上 `--layers <选项>` 重跑，"
+        "或者先把目录建好再用 `--base` 指过来。"
+    )
     return "\n".join(L)
 
 
@@ -93,8 +88,9 @@ def render_locate(res, root: Path, *, fond: str = "", book_title: str = "") -> s
         target = res.suggested_parent / res.item_name
         L.append("")
         L.append(f"如果就在这儿建，位置会是：{target}")
-        L.append("确认后加 --create-missing 重跑：")
-        L.append(f"  jacar.py plan {fond} --create-missing")
+        L.append("要建在这儿，带 --layers 重跑（full / N / book 三选一）：")
+        L.append(f"  jacar.py plan {fond} --layers <full|N|book>")
+        L.append(f"或者先跑 jacar.py plan {fond} 查看建层选项。")
         L.append("或者先自己把目录建好，再用 --base 指过来。")
     else:
         L.append("")
@@ -123,7 +119,10 @@ def render_plan(plan: dict, base: Path) -> str:
         L.append("")
 
     n_items = len(plan["items"])
-    L.append(f"材料总数：{plan['total']} 条（第 1 条是这册书本身，只用来起名字和导清单，不能下载）\n")
+    if plan.get("only_item"):
+        L.append(f"材料总数：本册共 {plan['total']} 条，本次只处理选中的 1 条\n")
+    else:
+        L.append(f"材料总数：{plan['total']} 条（第 1 条是这册书本身，只用来起名字和导清单，不能下载）\n")
 
     book_dir = Path(plan["book_dir"])
     L.append("我会建在这里：")

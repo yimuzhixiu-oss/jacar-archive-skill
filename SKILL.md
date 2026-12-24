@@ -6,9 +6,10 @@ description: >-
   生成目錄.md，支持翻页与断点续跑。
   当用户提到 JACAR、亚洲历史资料中心、アジア歴史資料センター、外務省外交史料館、
   国立公文書館、防卫研究所史料、或给出 jacar.archives.go.jp/aj/search?fond=… 链接并要求
-  下载/整理/归档史料时使用。也用于修复既有史料库的命名与缺失元数据。
+  下载/整理/归档史料时使用；也支持从单件 /das/meta/… 链接反查所属簿冊并只下该件或整冊，
+  以及国立公文書館 digital.archives.go.jp 的取件/影像链接。也用于修复既有史料库的命名与缺失元数据。
 metadata:
-  version: 2.0.0
+  version: 2.0.1
   requires:
     binaries: [python3]
     python: [requests, beautifulsoup4, Pillow]
@@ -74,7 +75,14 @@ python -c "import requests, bs4, PIL"; if ($?) { echo OK }
 pip install --user requests beautifulsoup4 Pillow
 ```
 
-脚本目录：`~/.workbuddy/skills/jacar-archive/scripts/`
+脚本位置：本 skill 目录下的 `scripts/jacar.py`。先设 Python 解释器（macOS / Linux 用 `python3`，Windows 用 `python`），下文命令都在本 skill 目录下执行：
+
+```bash
+PY=python3
+```
+
+Windows（cmd / PowerShell）把上面一行改为 `PY=python`（PowerShell 写 `$PY = "python"`）。
+不在 skill 目录下时，把命令里的 `scripts/jacar.py` 换成 `<本 skill 所在目录>/scripts/jacar.py`。
 
 脚本本身跨平台：Windows 上没有 `fcntl`，进程锁会自动改用 `msvcrt`，
 无需任何额外安装。
@@ -105,7 +113,7 @@ $PY scripts/jacar.py plan <链接或fond号>
 | 找到唯一一个，且与階層对得上 | 正常出清单，开头写明定位依据 |
 | 找到唯一，但与階層有出入 | 列出对不上的地方，等你拍板；确认无误加 `--accept` 继续 |
 | 找到多个同名 | 列出候选 + 可复制的 `--base` 命令，退出码 2 |
-| 库里没有这个件名 | 给出建议位置，提示加 `--create-missing` 或自己建好再用 `--base` |
+| 库里没有这个件名 | 给出建层选项；带 `--layers <full|N|book>` 重跑，或自己建好再用 `--base` |
 
 **原则：任何对不上的地方都交给你决定，脚本不替你拍板。**
 
@@ -152,7 +160,7 @@ $PY scripts/jacar.py config --reset                      # 全部清除
 
 `root` 是史料库的最外层目录（如 `/path/to/史料`），skill 代码里不含任何具体路径，换机器只改这里。
 
-`oldstyle_item_names` 开启后，`--create-missing` 新建件名目录时会把标题转成旧字体
+`oldstyle_item_names` 开启后，按 `--layers` 新建件名目录时会把标题转成旧字体
 （`欧州戦争…露国情報雑纂` → `歐州戰爭…露國情報雜纂`），与库里既有命名保持一致。
 只影响新建的那一层目录名，不改文件内容。
 
@@ -188,7 +196,6 @@ $PY scripts/jacar.py config --reset                      # 全部清除
 | --- | --- |
 | `--base` | 件名级目录；不传则按 `root` 自动定位 |
 | `--root` | 临时指定史料库根目录，覆盖配置 |
-| `--create-missing` | 目录不存在时，允许按建议位置新建 |
 | `--layers full\|N\|book` | 新建时往上建几层：`full` 完整階層 / `book` 只建簿冊 / `N` 建到第 N 级 |
 | `--only-item` | 给的是单件时，只下这一件 |
 | `--whole-book` | 给的是单件时，下它所属的整冊 |
@@ -221,20 +228,20 @@ $PY scripts/jacar.py config --reset                      # 全部清除
 问清楚再执行，目录不存在会自动创建：
 
 ```bash
-jacar.py config --root "<用户给的目录>"
+$PY scripts/jacar.py config --root "<用户给的目录>"
 ```
 
 **不要**自己编 `~/JACAR史料`、`E:\浏览器\JACAR史料` 这类路径，也不要用 `--root` 临时绕过询问。
 
 ### 1. 只下一件，还是下整冊
 
-用户给的是单件（`/das/meta/…`、`/das/image/…` 或 11 位编号）时，`plan` 会 `exit 2`，写明它属于哪一冊、共几件。
+用户给的是单件（`/das/meta/…`、`/das/image/…` 或 12 位编号（1 位字母 + 11 位数字））时，`plan` 会 `exit 2`，写明它属于哪一冊、共几件。
 
 **原样转述，等他选**，再带参数重跑：
 
 ```bash
-jacar.py plan <件编号> --only-item --layers <层数>    # 只下这一件
-jacar.py plan <簿冊编号> --whole-book --layers <层数>  # 下整冊
+$PY scripts/jacar.py plan <件编号> --only-item --layers <层数>    # 只下这一件
+$PY scripts/jacar.py plan <簿冊编号> --whole-book --layers <层数>  # 下整冊
 ```
 
 **不要**因为用户说"下载这个"就默认 `--only-item`——他可能想整冊。

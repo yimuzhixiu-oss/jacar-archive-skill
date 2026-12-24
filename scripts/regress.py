@@ -13,15 +13,14 @@ import argparse
 import csv
 import re
 import sys
-import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
 from client import make_client           # noqa: E402
 from naming import (                                  # noqa: E402
-    apply_parent_padding, compose_book_names, compose_name, compose_with_profile,
-    fit_name, load_profile, nfc, sanitize, variant_key,
+    apply_parent_padding, compose_book_names, fit_name, load_profile, nfc,
+    sanitize, variant_key,
 )
 from parser import REF_RE, parse_search  # noqa: E402
 
@@ -152,15 +151,20 @@ def main() -> int:
         titles: dict[str, str] = {}
         book_ref = ""
         page_no = 1
+        seen_refs: set[str] = set()
         try:
             while True:
                 html = client.text(f"https://www.jacar.archives.go.jp/aj/search?fond={fond}&page={page_no}")
                 sp = parse_search(html, page_no)
+                page_refs = {r.refcode for r in sp.records}
+                if not page_refs or page_refs <= seen_refs:
+                    break
+                seen_refs |= page_refs
                 for r in sp.records:
                     titles[r.refcode] = r.title
                     if r.is_book and not book_ref:
                         book_ref = r.refcode
-                if not sp.has_next or page_no >= sp.last_page:
+                if not sp.has_next:
                     break
                 page_no += 1
         except Exception as exc:                        # noqa: BLE001
@@ -169,6 +173,8 @@ def main() -> int:
 
         books_done += 1
         profile = load_profile(profile_dir, fond) if profile_dir else {}
+        if args.tail_rule:
+            profile = {**profile, "tail_rule": True}
 
         # 按 JACAR 检索页顺序生成整册名字：无序号条目必须跨条目占位，
         # 逐条算会全部落到 0.1，与实际落盘不符。簿冊行不参与占位。

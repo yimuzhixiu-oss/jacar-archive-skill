@@ -25,13 +25,14 @@ VARIANT = str.maketrans({
     "争": "爭", "雑": "雜", "剤": "劑", "斎": "齋", "歳": "歲", "亀": "龜",
 })
 
-# 主序号：1–2 位数字，可跟最多若干 .段；不吞空格（正文里的空格要保留）
+# 主序号：1–3 位数字，可跟最多若干 .段；不吞空格（正文里的空格要保留）
+# 负向断言阻止把「7年5月1日」「10月1日」这类日期开头当序号
 PREFIX = re.compile(
-    r"^([0-9０-９]{1,2}(?![0-9０-９])"
-    r"(?:[.．][0-9０-９]{1,2}(?![0-9０-９年]))*)"
+    r"^([0-9０-９]{1,3}(?![0-9０-９年月日巻卷冊册号回])"
+    r"(?:[.．][0-9０-９]{1,3}(?![0-9０-９年月日]))*)"
     r"[.．]?"
 )
-SUB = re.compile(r"^([0-9０-９]{1,2})(?![0-9０-９年])")
+SUB = re.compile(r"^([0-9０-９]{1,3})(?![0-9０-９年月日])")
 VOLUME = re.compile(r"^(.*?)[ \u3000]*(第[一二三四五六七八九十百0-9０-９]+[巻卷])$")
 
 ZERO_MAP = {"表紙": "0.", "表纸": "0.", "目次": "0.1", "目錄": "0.1", "目録": "0.1"}
@@ -127,7 +128,7 @@ def derive_numbering(
             return f"0.{n}", t
         return "", t
 
-    segs = [to_half_digits(x) for x in re.findall(r"[0-9０-９]{1,2}", m.group(1))]
+    segs = [to_half_digits(x) for x in re.findall(r"[0-9０-９]{1,3}", m.group(1))]
     rest = t[m.end():]
 
     if mode == "append":
@@ -136,7 +137,7 @@ def derive_numbering(
         if len(parts) > 1:
             for prev, nxt in zip(parts, parts[1:]):
                 # 优先取「／」前紧邻的数字：３ 〔…〕 ２／标题 → 子项 2
-                m_prev = re.search(r"[ \u3000]([0-9０-９]{1,2})[ \u3000]*$", prev)
+                m_prev = re.search(r"[ \u3000]([0-9０-９]{1,3})[ \u3000]*$", prev)
                 if m_prev:
                     subs.append(to_half_digits(m_prev.group(1)))
                     continue
@@ -148,11 +149,15 @@ def derive_numbering(
 
     # 可选：尾号并入（蒟蒻版那类「１ 露国政変概要 １」→ 1.1 + 露国政変概要 1）
     if tail_rule and len(segs) == 1:
-        mt = re.search(r"[ \u3000]([0-9０-９])(?![0-9０-９年])$", rest)
+        mt = re.search(r"[ \u3000]([0-9０-９]{1,2})(?![0-9０-９年月日])$", rest)
         if mt:
             segs.append(to_half_digits(mt.group(1)))
             rest = rest.lstrip(" \u3000")
-            rest = re.sub(r"([0-9０-９])$", lambda mo: to_half_digits(mo.group(1)), rest)
+            rest = re.sub(
+                r"([0-9０-９]{1,2})$",
+                lambda mo: to_half_digits(mo.group(1)),
+                rest,
+            )
 
     num = ".".join(segs)
     # 序号后不留空格（已有库一律「1.大正…」而非「1. 大正…」）
@@ -308,9 +313,21 @@ def sanitize(name: str, *, collapse_spaces: bool = True) -> str:
 
 
 def fit_name(name: str, max_bytes: int = 180) -> tuple[str, bool]:
+    if max_bytes <= 0:
+        return "", True
     raw = name.encode("utf-8")
     if len(raw) <= max_bytes:
         return name, False
+    if max_bytes < 4:
+        out: list[str] = []
+        used = 0
+        for ch in name:
+            size = len(ch.encode("utf-8"))
+            if used + size > max_bytes:
+                break
+            out.append(ch)
+            used += size
+        return "".join(out), True
     cut = name
     while cut and len(cut.encode("utf-8")) > max_bytes - 3:
         cut = cut[:-1]
@@ -353,20 +370,25 @@ def resolve_path(
     *,
     key=variant_key,
     dry: bool = True,
+    max_name_bytes: int = 240,
 ) -> tuple[Path, list[str]]:
     """在 base 下逐段下钻，已有目录复用，没有的按需新建。"""
     notes: list[str] = []
     cur = base
     for seg in segments:
-        hit = match_existing(cur, seg, key=key)
+        clean_seg = sanitize(seg)
+        clean_seg, _ = fit_name(clean_seg, max_name_bytes)
+        if not clean_seg:
+            continue
+        hit = match_existing(cur, clean_seg, key=key)
         if hit is not None:
-            if hit.name != seg:
+            if hit.name != clean_seg:
                 notes.append(f"复用已有目录「{hit.name}」（原文为「{seg}」）")
             cur = hit
         else:
-            cur = cur / seg
+            cur = cur / clean_seg
             if dry:
-                notes.append(f"将新建「{seg}」")
+                notes.append(f"将新建「{clean_seg}」")
     return cur, notes
 
 
@@ -376,6 +398,7 @@ def resolve_book_dir(
     *,
     override: str | None = None,
     dry: bool = True,
+    max_name_bytes: int = 240,
 ) -> tuple[Path, list[str]]:
     """返回 (簿冊目录, 说明信息)。
 
@@ -390,9 +413,14 @@ def resolve_book_dir(
         return base, ["标题为空，直接落在 base"]
 
     base_key = variant_key(base.name)
-    if len(segs) >= 2 and variant_key(segs[0]) == base_key:
+    if segs and variant_key(segs[0]) == base_key:
+        if len(segs) == 1:
+            notes.append(f"簿冊名「{segs[0]}」与 base 同名，直接使用 base")
+            return base, notes
         notes.append(f"首段「{segs[0]}」与 base 同名，已跳过")
         segs = segs[1:]
 
-    cur, path_notes = resolve_path(base, segs, dry=dry)
+    cur, path_notes = resolve_path(
+        base, segs, dry=dry, max_name_bytes=max_name_bytes
+    )
     return cur, notes + path_notes
